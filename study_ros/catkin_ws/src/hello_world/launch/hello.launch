@@ -1,0 +1,6 @@
+<launch>
+    <node pkg="hello_world" type="my_server" name="hello1" output="screen"/>
+    <node pkg="hello_world" type="my_client" name="hello2" output="screen"/>
+        <param name="a" value="5"/>
+        <param name="b" value="10"/>
+</launch>

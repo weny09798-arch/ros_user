@@ -1,0 +1,9 @@
+<launch>
+    <!-- 先启动 mavros，连接 Pixhawk -->
+    <include file="$(find mavros)/launch/px4.launch">
+        <arg name="fcu_url" value="/dev/ttyACM0:57600"/>
+    </include>
+
+    <!-- 再启动 offboard_node -->
+    <node pkg="px4_offboard_demo" type="offboard_node" name="offboard_node" output="screen"/>
+</launch>

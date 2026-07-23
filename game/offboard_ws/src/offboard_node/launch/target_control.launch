@@ -1,0 +1,22 @@
+<!--
+  target_control.launch - Offboard control + WASD keyboard target publisher
+
+  Usage:
+    roslaunch offboard_node target_control.launch
+
+  This launches:
+    1. offboard_node_node - Main offboard control (hover at 1.2m, smooth mover)
+    2. target_publisher_node - WASD keyboard + direct coordinate input
+       (opens in a separate xterm window for interactive control)
+-->
+
+<launch>
+    <!-- Offboard control node -->
+    <node name="offboard_node" pkg="offboard_node" type="offboard_node_node" output="screen">
+    </node>
+
+    <!-- WASD keyboard target publisher (opens in its own terminal) -->
+    <node name="target_publisher" pkg="offboard_node" type="target_publisher_node" 
+          output="screen" launch-prefix="xterm -e">
+    </node>
+</launch>

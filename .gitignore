@@ -1,0 +1,36 @@
+# Catkin / ROS build artifacts
+build/
+devel/
+install/
+logs/
+.catkin_tools/
+
+# Nested workspace builds
+**/build/
+**/devel/
+**/install/
+
+# Compiled / binary
+*.o
+*.a
+*.so
+*.so.*
+*.pyc
+__pycache__/
+*.egg-info/
+
+# Large vendor archives / SDK builds
+study_ros/Livox_SDK2_v1.3.0.zip
+study_ros/Livox_SDK2_v1.3.0/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# ROS bags / large data
+*.bag
+*.pcd
+*.ply

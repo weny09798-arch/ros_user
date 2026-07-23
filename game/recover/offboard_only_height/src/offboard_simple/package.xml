@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>offboard_simple</name>
+  <version>0.0.1</version>
+  <description>Simple offboard hover at 1.2m</description>
+  <maintainer email="user@todo.com">user</maintainer>
+  <license>BSD</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <depend>roscpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>mavros_msgs</depend>
+</package>
