@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<launch>
+    <node name="offboard_simple" pkg="offboard_simple" type="offboard_simple_node" output="screen"/>
+</launch>

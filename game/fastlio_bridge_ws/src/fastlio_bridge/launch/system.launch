@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<launch>
+
+    <!-- 
+    ============================================
+    FAST-LIO + MAVROS + Bridge 系统一键启动
+    比赛专用版 (无RViz)
+    ============================================
+    -->
+
+    <!-- 1. 启动 MAVROS -->
+    <include file="$(find mavros)/launch/px4.launch">
+        <arg name="fcu_url" value="/dev/ttyACM0"/>
+    </include>
+
+    <!-- 2. 启动 Mid360 雷达驱动 (使用绝对路径) -->
+    <include file="/home/user/game/fastlio_bridge_ws/src/livox_ros_driver2/launch/msg_MID360.launch">
+        <arg name="xfer_format" value="1"/>
+    </include>
+
+    <!-- 3. 启动 FAST-LIO (关闭RViz) -->
+    <include file="$(find fast_lio)/launch/mapping_mid360.launch">
+        <arg name="rviz" value="false"/>
+    </include>
+
+    <!-- 4. 启动 Bridge (FAST-LIO -> MAVROS) -->
+    <node pkg="fastlio_bridge" 
+          type="fastlio_bridge" 
+          name="fastlio_bridge" 
+          output="screen"/>
+
+</launch>

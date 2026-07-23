@@ -1,0 +1,456 @@
+/**
+ * offboard_node.cpp - Offboard control node implementation
+ *
+ * Controls UAV offboard hover at 1.2m with smooth climb.
+ * Features:
+ * - Locked XY at takeoff to prevent FAST-LIO drift feedback
+ * - Smooth climb at configurable speed (0.3 m/s)
+ * - Safe handling of OFFBOARD mode loss (no auto-land)
+ *
+ * Usage:
+ *   rosrun offboard_node offboard_node
+ */
+
+#include "offboard_node/offboard_node.h"
+#include <cmath>
+
+// ============================================================
+// Constructor
+// ============================================================
+OffboardNode::OffboardNode()
+    : pose_received_(false)
+    , mover_(0.3, 20)  // speed=0.3m/s, rate=20Hz
+    , current_setpoint_x_(0.0)
+    , current_setpoint_y_(0.0)
+    , current_setpoint_z_(0.0)
+    , current_waypoint_index_(0)
+    , mission_started_(false)
+    , mission_active_(false)
+    , target_wp_x_(0.0)
+    , target_wp_y_(0.0)
+    , TARGET_ALTITUDE_(1.2)
+    , SETPOINT_RATE_(20)
+    , CLIMB_SPEED_(0.3)
+    , PRE_ARM_SETPOINT_COUNT_(100)
+    , WAYPOINT_RADIUS_(0.1)
+    , WAYPOINT_HOLD_TIME_(3.0)
+{
+    // Subscribers
+    state_sub_ = nh_.subscribe<mavros_msgs::State>(
+        "/mavros/state", 10, &OffboardNode::stateCb, this);
+    pose_sub_ = nh_.subscribe<geometry_msgs::PoseStamped>(
+        "/mavros/local_position/pose", 10, &OffboardNode::poseCb, this);
+    target_sub_ = nh_.subscribe<geometry_msgs::PoseStamped>(
+        "/target_position", 10, &OffboardNode::targetCb, this);
+
+    // Subscribe to ground station data
+    // 1. Path (waypoints)
+    path_sub_ = nh_.subscribe<uart_screen_cpp::Path2D>(
+        "/planned_path", 1, &OffboardNode::pathCb, this);
+    
+    // 2. Mission command
+    mission_cmd_sub_ = nh_.subscribe<std_msgs::String>(
+        "/mission_command", 1, &OffboardNode::missionCmdCb, this);
+
+    // Publisher
+    setpoint_pub_ = nh_.advertise<geometry_msgs::PoseStamped>(
+        "/mavros/setpoint_position/local", 10);
+
+    // Service clients
+    arm_client_ = nh_.serviceClient<mavros_msgs::CommandBool>(
+        "/mavros/cmd/arming");
+    set_mode_client_ = nh_.serviceClient<mavros_msgs::SetMode>(
+        "/mavros/set_mode");
+
+    // Initialize setpoint message (orientation will be set from actual pose later)
+    setpoint_msg_.pose.orientation.w = 1.0;
+}
+
+// ============================================================
+// Callbacks
+// ============================================================
+void OffboardNode::stateCb(const mavros_msgs::State::ConstPtr& msg)
+{
+    current_state_ = *msg;
+}
+
+void OffboardNode::poseCb(const geometry_msgs::PoseStamped::ConstPtr& msg)
+{
+    current_pose_ = *msg;
+    pose_received_ = true;
+}
+// ============================================================
+// Path callback: receive waypoints from ground station
+// ============================================================
+void OffboardNode::pathCb(const uart_screen_cpp::Path2D::ConstPtr& msg)
+{
+    // Prevent updating waypoints while mission is active
+    if (mission_active_)
+    {
+        ROS_WARN("Mission in progress! Ignoring new waypoints. "
+                 "Wait for mission to complete or send STOP first.");
+        return;
+    }
+
+    waypoints_ = msg->points;
+    current_waypoint_index_ = 0;
+    ROS_INFO("Path received, %zu waypoints", waypoints_.size());
+    for (size_t i = 0; i < waypoints_.size(); ++i)
+    {
+        ROS_INFO("  %zu: x=%.2f y=%.2f",
+                 i + 1, waypoints_[i].x, waypoints_[i].y);
+    }
+}
+
+// ============================================================
+// Mission command callback: START to begin mission
+// ============================================================
+void OffboardNode::missionCmdCb(const std_msgs::String::ConstPtr& msg)
+{
+    if (msg->data == "START")
+    {
+        if (waypoints_.empty())
+        {
+            ROS_WARN("Received START but waypoint list is empty! Send waypoints first");
+            return;
+        }
+        if (mission_started_ || mission_active_)
+        {
+            ROS_WARN("Mission already started or in progress! Ignoring duplicate START.");
+            return;
+        }
+        mission_started_ = true;
+        ROS_INFO("Received START, arming in 2 seconds...");
+    }
+}
+// ============================================================
+// Target callback: receive new target from target_publisher
+// ============================================================
+void OffboardNode::targetCb(const geometry_msgs::PoseStamped::ConstPtr& msg)
+{
+   mover_.setTarget(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
+    ROS_INFO("New target from ground station: (%.2f, %.2f, %.2f)",
+             msg->pose.position.x, msg->pose.position.y, msg->pose.position.z); 
+}
+
+// ============================================================
+// Helper: publish current setpoint
+// ============================================================
+void OffboardNode::publishSetpoint()
+{
+    setpoint_msg_.header.stamp = ros::Time::now();
+    //setpoint_msg_.header.frame_id = "map";
+    setpoint_pub_.publish(setpoint_msg_);
+}
+
+// ============================================================
+// Helper: call set_mode service
+// ============================================================
+bool OffboardNode::callSetMode(const std::string& mode)
+{
+    mavros_msgs::SetMode cmd;
+    cmd.request.custom_mode = mode;
+    if (set_mode_client_.call(cmd) && cmd.response.mode_sent)
+    {
+        ROS_INFO("Mode set to %s successfully.", mode.c_str());
+        return true;
+    }
+    else
+    {
+        ROS_WARN("Failed to set mode to %s.", mode.c_str());
+        return false;
+    }
+}
+
+// ============================================================
+// Step: wait for MAVROS connection
+// ============================================================
+void OffboardNode::waitForConnection()
+{
+    ROS_INFO("Waiting for MAVROS connection to FCU...");
+    ros::Rate rate(SETPOINT_RATE_);
+    while (ros::ok() && !current_state_.connected)
+    {
+        ros::spinOnce();
+        rate.sleep();
+    }
+    ROS_INFO("MAVROS connected to FCU!");
+}
+
+// ============================================================
+// Step: wait for local position estimate
+// ============================================================
+void OffboardNode::waitForLocalPose()
+{
+    ROS_INFO("Waiting for local position estimate...");
+    ros::Rate rate(SETPOINT_RATE_);
+    while (ros::ok() && !pose_received_)
+    {
+        ros::spinOnce();
+        rate.sleep();
+    }
+    ROS_INFO("Local position received: x=%.2f, y=%.2f, z=%.2f",
+             current_pose_.pose.position.x,
+             current_pose_.pose.position.y,
+             current_pose_.pose.position.z);
+}
+
+// ============================================================
+// Step: send initial setpoints (required before arming/offboard)
+// ============================================================
+void OffboardNode::sendInitSetpoints()
+{
+    ROS_INFO("Sending initial setpoints before arming...");
+
+    ros::Rate rate(SETPOINT_RATE_);
+    setpoint_msg_.pose.position.x = current_pose_.pose.position.x;
+    setpoint_msg_.pose.position.y = current_pose_.pose.position.y;
+    setpoint_msg_.pose.position.z = current_pose_.pose.position.z;
+    // Use actual yaw from MAVROS local position to prevent sudden rotation
+    setpoint_msg_.pose.orientation = current_pose_.pose.orientation;
+
+    for (int i = 0; i < PRE_ARM_SETPOINT_COUNT_; i++)
+    {
+        if (!ros::ok())
+            return;
+        publishSetpoint();
+        ros::spinOnce();
+        rate.sleep();
+    }
+    ROS_INFO("Initial setpoints sent.");
+}
+
+// ============================================================
+// Step: arm the drone
+// ============================================================
+bool OffboardNode::arm()
+{
+    ROS_INFO("Attempting to arm...");
+
+    mavros_msgs::CommandBool arm_cmd;
+    arm_cmd.request.value = true;
+
+    if (arm_client_.call(arm_cmd) && arm_cmd.response.success)
+    {
+        ROS_INFO("Arm command successful!");
+        return true;
+    }
+    else
+    {
+        ROS_ERROR("Failed to arm. Exiting.");
+        return false;
+    }
+}
+
+// ============================================================
+// Step: switch to OFFBOARD mode
+// ============================================================
+bool OffboardNode::setOffboardMode()
+{
+    ROS_INFO("Attempting to set OFFBOARD mode...");
+    return callSetMode("OFFBOARD");
+}
+
+// ============================================================
+// Step: hover loop with smooth climb + waypoint mission
+// ============================================================
+void OffboardNode::hoverLoop()
+{
+    // Lock XY at takeoff to prevent FAST-LIO drift feedback loop
+    double locked_x = current_pose_.pose.position.x;
+    double locked_y = current_pose_.pose.position.y;
+    double start_z   = current_pose_.pose.position.z;
+
+    // Initialize setpoint to current position
+    current_setpoint_x_ = locked_x;
+    current_setpoint_y_ = locked_y;
+    current_setpoint_z_ = start_z;
+
+    // Set target: locked XY, climb to TARGET_ALTITUDE
+    mover_.reset(locked_x, locked_y, start_z);
+    mover_.setTarget(locked_x, locked_y, TARGET_ALTITUDE_);
+
+    ROS_INFO("Starting smooth climb to %.2f m at %.1f m/s...",
+             TARGET_ALTITUDE_, CLIMB_SPEED_);
+    ROS_INFO("Locked XY position: x=%.2f, y=%.2f", locked_x, locked_y);
+
+    ros::Rate rate(SETPOINT_RATE_);
+
+    while (ros::ok())
+    {
+        // ============================================================
+        // Waypoint mission logic
+        // ============================================================
+        if (mission_active_)
+        {
+            // Check if drone has reached current waypoint (using real position)
+            double dx = current_pose_.pose.position.x - target_wp_x_;
+            double dy = current_pose_.pose.position.y - target_wp_y_;
+            double dist = std::sqrt(dx*dx + dy*dy);
+
+            if (dist < WAYPOINT_RADIUS_)
+            {
+                // Reached current waypoint!
+                ROS_INFO("Reached waypoint %d/%zu, holding %.1f sec...",
+                         current_waypoint_index_ + 1,
+                         waypoints_.size(),
+                         WAYPOINT_HOLD_TIME_);
+
+                // Hold position for WAYPOINT_HOLD_TIME_ seconds
+                // (keep sending same setpoint during hold)
+                ros::Time hold_start = ros::Time::now();
+                while (ros::ok() && (ros::Time::now() - hold_start).toSec() < WAYPOINT_HOLD_TIME_)
+                {
+                    // Keep publishing same setpoint (mover_ already at target)
+                    mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
+                    setpoint_msg_.pose.position.x = current_setpoint_x_;
+                    setpoint_msg_.pose.position.y = current_setpoint_y_;
+                    setpoint_msg_.pose.position.z = current_setpoint_z_;
+                    publishSetpoint();
+                    ros::spinOnce();
+                    rate.sleep();
+                }
+
+                // Move to next waypoint
+                current_waypoint_index_++;
+
+                if (current_waypoint_index_ < (int)waypoints_.size())
+                {
+                    // More waypoints remaining
+                    target_wp_x_ = waypoints_[current_waypoint_index_].x;
+                    target_wp_y_ = waypoints_[current_waypoint_index_].y;
+                    mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                    ROS_INFO("-> Flying to waypoint %d/%zu: (%.2f, %.2f)",
+                             current_waypoint_index_ + 1,
+                             waypoints_.size(),
+                             target_wp_x_, target_wp_y_);
+                }
+                else
+                {
+                    // All waypoints completed
+                    mission_active_ = false;
+                    ROS_INFO("All waypoints completed, hovering for new commands");
+                }
+            }
+        }
+        else if (mission_started_ && mover_.isTargetReached())
+        {
+            // Climb to 1.2m completed, start waypoint mission
+            if (!waypoints_.empty())
+            {
+                mission_active_ = true;
+                target_wp_x_ = waypoints_[0].x;
+                target_wp_y_ = waypoints_[0].y;
+                mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                ROS_INFO("-> Starting waypoint mission, flying to waypoint 1/%zu: (%.2f, %.2f)",
+                         waypoints_.size(), target_wp_x_, target_wp_y_);
+            }
+        }
+
+        // ============================================================
+        // Smooth mover update + publish setpoint
+        // ============================================================
+        mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
+
+        setpoint_msg_.pose.position.x = current_setpoint_x_;
+        setpoint_msg_.pose.position.y = current_setpoint_y_;
+        setpoint_msg_.pose.position.z = current_setpoint_z_;
+        publishSetpoint();
+
+        // Check if we lost OFFBOARD mode
+        if (current_state_.mode != "OFFBOARD")
+        {
+            ROS_WARN_THROTTLE(5.0,
+                "OFFBOARD mode lost! Current mode: %s. "
+                "Pilot has manual control. Still sending setpoints...",
+                current_state_.mode.c_str());
+        }
+
+        ros::spinOnce();
+        rate.sleep();
+    }
+
+    ROS_INFO("Offboard node finished.");
+}
+
+// ============================================================
+// Main execution
+// ============================================================
+void OffboardNode::run()
+{
+    waitForConnection();
+    waitForLocalPose();
+    sendInitSetpoints();
+
+    // Keep the whole pre-flight loop at the setpoint rate so the stream
+    // NEVER drops below PX4's 2Hz / 0.5s offboard-loss threshold.
+    ros::Rate rate(SETPOINT_RATE_);
+
+    // ============================================================
+    // Wait for START command from ground station.
+    // IMPORTANT: keep publishing setpoints here, otherwise the stream
+    // breaks while we wait and PX4 refuses to enter OFFBOARD later.
+    // ============================================================
+    ROS_INFO("Waiting for START command... (send waypoints first, then 'START')");
+    while (ros::ok() && !mission_started_)
+    {
+        publishSetpoint();  // hold at current pose, keep stream alive
+        ROS_INFO_THROTTLE(2.0,
+            "[WAIT-START] connected=%d armed=%d mode=%s waypoints=%zu "
+            "hold_sp=(%.2f, %.2f, %.2f)",
+            current_state_.connected, current_state_.armed,
+            current_state_.mode.c_str(), waypoints_.size(),
+            setpoint_msg_.pose.position.x,
+            setpoint_msg_.pose.position.y,
+            setpoint_msg_.pose.position.z);
+        ros::spinOnce();
+        rate.sleep();
+    }
+    ROS_INFO("[WAIT-START] START received. Beginning arm + OFFBOARD sequence.");
+
+    // ============================================================
+    // Arm + switch to OFFBOARD, retrying once per second while the
+    // setpoint stream keeps flowing. Success is judged from the FCU
+    // state (armed && mode==OFFBOARD), NOT from the service ack, and
+    // we never give up / exit early here.
+    // ============================================================
+    ros::Time last_request = ros::Time::now();
+    while (ros::ok() &&
+           !(current_state_.armed && current_state_.mode == "OFFBOARD"))
+    {
+        publishSetpoint();  // stream must stay alive across the switch
+
+        if (current_state_.mode != "OFFBOARD" &&
+            (ros::Time::now() - last_request > ros::Duration(1.0)))
+        {
+            ROS_INFO("[ARM-OFFB] Requesting OFFBOARD... (mode=%s armed=%d)",
+                     current_state_.mode.c_str(), current_state_.armed);
+            setOffboardMode();  // retry; logs its own success/failure
+            last_request = ros::Time::now();
+        }
+        else if (!current_state_.armed &&
+                 (ros::Time::now() - last_request > ros::Duration(1.0)))
+        {
+            ROS_INFO("[ARM-OFFB] Requesting ARM... (mode=%s armed=%d)",
+                     current_state_.mode.c_str(), current_state_.armed);
+            arm();  // retry; logs its own success/failure
+            last_request = ros::Time::now();
+        }
+
+        ROS_INFO_THROTTLE(1.0,
+            "[ARM-OFFB] waiting: armed=%d mode=%s",
+            current_state_.armed, current_state_.mode.c_str());
+
+        ros::spinOnce();
+        rate.sleep();
+    }
+
+    if (!ros::ok())
+        return;
+
+    ROS_INFO("[ARM-OFFB] SUCCESS: armed=%d mode=%s. Entering hover loop.",
+             current_state_.armed, current_state_.mode.c_str());
+
+    hoverLoop();
+}
+

@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- Offboard hover node (C++) -->
+    <node name="offboard_node" pkg="offboard_node" type="offboard_node_node" output="screen">
+    </node>
+</launch>
