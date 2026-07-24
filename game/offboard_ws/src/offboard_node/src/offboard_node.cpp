@@ -34,7 +34,7 @@ OffboardNode::OffboardNode()
     , CLIMB_SPEED_(0.3)
     , PRE_ARM_SETPOINT_COUNT_(100)
     , WAYPOINT_RADIUS_(0.1)
-    , WAYPOINT_HOLD_TIME_(2.5)
+    , WAYPOINT_HOLD_TIME_(1.5)
 {
     // Subscribers
     state_sub_ = nh_.subscribe<mavros_msgs::State>(
@@ -287,7 +287,14 @@ void OffboardNode::hoverLoop()
     const double WAYPOINT_SLOWDOWN_GAIN = 0.55;   // v_limit = gain * distance
     const double WAYPOINT_STOP_SPEED = 0.08;      // m/s
     const double WAYPOINT_STABLE_TIME = 0.40;     // seconds
-    const double ALT_PAUSE_XY = 0.10;             // m, pause XY if |z_err| larger
+    const double ALT_PAUSE_XY = 0.08;             // m, pause XY if |z_err| larger
+
+    // Last waypoint is 0.5 m from (0,0). Moving 0.5 m toward origin while
+    // descending 0.5 m gives a 45-degree return, ending at z=0.7 m.
+    const double DIAGONAL_END_Z = TARGET_ALTITUDE_ - 0.5;
+    const double LANDING_Z = 0.0;
+    const double LANDING_XY_RADIUS = 0.10;
+    const double LANDING_Z_RADIUS = 0.08;
 
     double filtered_vx = 0.0;
     double filtered_vy = 0.0;
@@ -296,6 +303,9 @@ void OffboardNode::hoverLoop()
     ros::Time last_velocity_time = ros::Time::now();
     ros::Time waypoint_stable_since(0);
     bool paused_for_altitude = false;
+    bool returning_diagonal = false;
+    bool landing_vertical = false;
+    bool landing_complete = false;
 
     while (ros::ok())
     {
@@ -317,15 +327,20 @@ void OffboardNode::hoverLoop()
             last_velocity_time = now;
         }
 
+        const bool normal_waypoint_flight =
+            mission_active_ && !returning_diagonal && !landing_vertical;
+
         // Real altitude error: used both to hold height and to gate XY motion.
+        // Only enforced during normal waypoint flight, not during descent.
         const double real_z = current_pose_.pose.position.z;
         const double z_err = TARGET_ALTITUDE_ - real_z;
-        const bool altitude_ok = std::abs(z_err) <= ALT_PAUSE_XY;
+        const bool altitude_ok =
+            !normal_waypoint_flight || std::abs(z_err) <= ALT_PAUSE_XY;
 
         // ============================================================
         // Waypoint mission logic
         // ============================================================
-        if (mission_active_)
+        if (normal_waypoint_flight)
         {
             // Check if drone has reached current waypoint (using real position)
             double dx = current_pose_.pose.position.x - target_wp_x_;
@@ -392,13 +407,61 @@ void OffboardNode::hoverLoop()
                 }
                 else
                 {
-                    // All waypoints completed
-                    mission_active_ = false;
-                    ROS_INFO("All waypoints completed, hovering for new commands");
+                    // All waypoints completed. Return to origin at 45 degrees.
+                    returning_diagonal = true;
+                    paused_for_altitude = false;
+                    mover_.setSpeed(0.20);
+                    mover_.setTarget(0.0, 0.0, DIAGONAL_END_Z);
+                    ROS_INFO("All waypoints completed. Returning to origin at "
+                             "45 degrees: target=(0.00, 0.00, %.2f)",
+                             DIAGONAL_END_Z);
                 }
             }
         }
-        else if (mission_started_ && mover_.isTargetReached())
+        else if (mission_active_ && returning_diagonal)
+        {
+            const double return_dx = current_pose_.pose.position.x;
+            const double return_dy = current_pose_.pose.position.y;
+            const double return_xy_dist =
+                std::sqrt(return_dx * return_dx + return_dy * return_dy);
+            const double return_z_error =
+                std::abs(current_pose_.pose.position.z - DIAGONAL_END_Z);
+
+            if (return_xy_dist < LANDING_XY_RADIUS &&
+                return_z_error < LANDING_Z_RADIUS)
+            {
+                returning_diagonal = false;
+                landing_vertical = true;
+                mover_.setSpeed(0.12);
+                mover_.setTarget(0.0, 0.0, LANDING_Z);
+                ROS_INFO("Reached origin at z=%.2f. Starting vertical OFFBOARD descent.",
+                         DIAGONAL_END_Z);
+            }
+        }
+        else if (mission_active_ && landing_vertical)
+        {
+            const double landing_xy_dist = std::sqrt(
+                current_pose_.pose.position.x * current_pose_.pose.position.x +
+                current_pose_.pose.position.y * current_pose_.pose.position.y);
+
+            if (landing_xy_dist < LANDING_XY_RADIUS &&
+                current_pose_.pose.position.z <= LANDING_Z_RADIUS)
+            {
+                landing_vertical = false;
+                landing_complete = true;
+                mission_active_ = false;
+                mission_started_ = false;
+                current_setpoint_x_ = 0.0;
+                current_setpoint_y_ = 0.0;
+                current_setpoint_z_ = LANDING_Z;
+                mover_.reset(0.0, 0.0, LANDING_Z);
+                ROS_INFO("Landing position reached near (0,0,0). "
+                         "Holding OFFBOARD ground setpoint; disarm manually.");
+            }
+        }
+        else if (!landing_complete &&
+                 mission_started_ &&
+                 mover_.isTargetReached())
         {
             // Climb to 1.2m completed, start waypoint mission
             if (!waypoints_.empty())
@@ -416,7 +479,7 @@ void OffboardNode::hoverLoop()
         // ============================================================
         // Smooth mover update + publish setpoint
         // ============================================================
-        if (mission_active_ && !altitude_ok)
+        if (normal_waypoint_flight && !altitude_ok)
         {
             // Altitude dropped: freeze XY at current setpoint, only recover Z.
             // This keeps height hold from fighting horizontal tracking.
@@ -430,7 +493,7 @@ void OffboardNode::hoverLoop()
         else
         {
             // After an altitude pause, re-arm the current waypoint target once.
-            if (mission_active_ && paused_for_altitude)
+            if (normal_waypoint_flight && paused_for_altitude)
             {
                 mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
                 paused_for_altitude = false;
@@ -442,7 +505,7 @@ void OffboardNode::hoverLoop()
             const double previous_setpoint_y = current_setpoint_y_;
             mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
 
-            if (mission_active_)
+            if (normal_waypoint_flight)
             {
                 const double real_dx =
                     current_pose_.pose.position.x - target_wp_x_;
@@ -474,10 +537,21 @@ void OffboardNode::hoverLoop()
             }
         }
 
-        // Pin commanded altitude once we are in / past climb completion.
-        // Do not snap Z during the initial smooth climb.
-        if (mission_active_ || (mission_started_ && mover_.isTargetReached()))
+        // Pin commanded altitude only during normal waypoint flight / after climb.
+        // Do not snap Z during diagonal return or vertical landing.
+        if (normal_waypoint_flight ||
+            (!returning_diagonal && !landing_vertical && !landing_complete &&
+             mission_started_ && mover_.isTargetReached()))
+        {
             current_setpoint_z_ = TARGET_ALTITUDE_;
+        }
+
+        if (landing_complete)
+        {
+            current_setpoint_x_ = 0.0;
+            current_setpoint_y_ = 0.0;
+            current_setpoint_z_ = LANDING_Z;
+        }
 
         setpoint_msg_.pose.position.x = current_setpoint_x_;
         setpoint_msg_.pose.position.y = current_setpoint_y_;
