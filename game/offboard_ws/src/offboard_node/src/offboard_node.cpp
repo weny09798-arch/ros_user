@@ -288,6 +288,7 @@ void OffboardNode::hoverLoop()
     const double WAYPOINT_STOP_SPEED = 0.08;      // m/s
     const double WAYPOINT_STABLE_TIME = 0.40;     // seconds
     const double ALT_PAUSE_XY = 0.08;             // m, pause XY if |z_err| larger
+    const double ALT_RESUME_XY = 0.05;            // m, hysteresis avoids chatter
 
     // Last waypoint is 0.5 m from (0,0). Moving 0.5 m toward origin while
     // descending 0.5 m gives a 45-degree return, ending at z=0.7 m.
@@ -327,20 +328,23 @@ void OffboardNode::hoverLoop()
             last_velocity_time = now;
         }
 
-        const bool normal_waypoint_flight =
+        // Snapshot used only by the mission-state logic below. The state can
+        // change later in this iteration, so recompute it before mover update.
+        const bool waypoint_phase_at_loop_start =
             mission_active_ && !returning_diagonal && !landing_vertical;
 
         // Real altitude error: used both to hold height and to gate XY motion.
         // Only enforced during normal waypoint flight, not during descent.
         const double real_z = current_pose_.pose.position.z;
         const double z_err = TARGET_ALTITUDE_ - real_z;
+        const double abs_z_err = std::abs(z_err);
         const bool altitude_ok =
-            !normal_waypoint_flight || std::abs(z_err) <= ALT_PAUSE_XY;
+            !paused_for_altitude && abs_z_err <= ALT_PAUSE_XY;
 
         // ============================================================
         // Waypoint mission logic
         // ============================================================
-        if (normal_waypoint_flight)
+        if (waypoint_phase_at_loop_start)
         {
             // Check if drone has reached current waypoint (using real position)
             double dx = current_pose_.pose.position.x - target_wp_x_;
@@ -479,13 +483,24 @@ void OffboardNode::hoverLoop()
         // ============================================================
         // Smooth mover update + publish setpoint
         // ============================================================
-        if (normal_waypoint_flight && !altitude_ok)
+        // Recompute after mission-state transitions. In particular, when the
+        // last waypoint switches to diagonal return, this must become false
+        // immediately so waypoint limiting cannot overwrite the return target.
+        const bool normal_waypoint_flight =
+            mission_active_ && !returning_diagonal && !landing_vertical;
+        const bool altitude_pause_required =
+            normal_waypoint_flight &&
+            (paused_for_altitude
+                ? abs_z_err > ALT_RESUME_XY
+                : abs_z_err > ALT_PAUSE_XY);
+
+        if (altitude_pause_required)
         {
             // Altitude dropped: freeze XY at current setpoint, only recover Z.
             // This keeps height hold from fighting horizontal tracking.
             ROS_WARN_THROTTLE(1.0,
                 "Altitude error %.2f m (real_z=%.2f), pausing XY until within %.2f m",
-                z_err, real_z, ALT_PAUSE_XY);
+                z_err, real_z, ALT_RESUME_XY);
             current_setpoint_z_ = TARGET_ALTITUDE_;
             mover_.setTarget(current_setpoint_x_, current_setpoint_y_, TARGET_ALTITUDE_);
             paused_for_altitude = true;
