@@ -12,6 +12,7 @@
  */
 
 #include "offboard_node/offboard_node.h"
+#include <algorithm>
 #include <cmath>
 
 // ============================================================
@@ -33,7 +34,7 @@ OffboardNode::OffboardNode()
     , CLIMB_SPEED_(0.3)
     , PRE_ARM_SETPOINT_COUNT_(100)
     , WAYPOINT_RADIUS_(0.1)
-    , WAYPOINT_HOLD_TIME_(3.0)
+    , WAYPOINT_HOLD_TIME_(2.5)
 {
     // Subscribers
     state_sub_ = nh_.subscribe<mavros_msgs::State>(
@@ -139,7 +140,7 @@ void OffboardNode::targetCb(const geometry_msgs::PoseStamped::ConstPtr& msg)
 void OffboardNode::publishSetpoint()
 {
     setpoint_msg_.header.stamp = ros::Time::now();
-    //setpoint_msg_.header.frame_id = "map";
+    setpoint_msg_.header.frame_id = "map";
     setpoint_pub_.publish(setpoint_msg_);
 }
 
@@ -276,8 +277,51 @@ void OffboardNode::hoverLoop()
 
     ros::Rate rate(SETPOINT_RATE_);
 
+    // Waypoint overshoot compensation (tighter after altitude hold restored
+    // horizontal tracking authority):
+    // 1. Slow the moving position setpoint as the real aircraft approaches.
+    // 2. Do not declare arrival until horizontal speed is also low.
+    // 3. If real altitude drops, freeze XY and only recover Z.
+    const double WAYPOINT_MAX_SPEED = 0.20;       // m/s
+    const double WAYPOINT_MIN_SPEED = 0.04;       // m/s, prevents stalling
+    const double WAYPOINT_SLOWDOWN_GAIN = 0.55;   // v_limit = gain * distance
+    const double WAYPOINT_STOP_SPEED = 0.08;      // m/s
+    const double WAYPOINT_STABLE_TIME = 0.40;     // seconds
+    const double ALT_PAUSE_XY = 0.10;             // m, pause XY if |z_err| larger
+
+    double filtered_vx = 0.0;
+    double filtered_vy = 0.0;
+    double last_pose_x = current_pose_.pose.position.x;
+    double last_pose_y = current_pose_.pose.position.y;
+    ros::Time last_velocity_time = ros::Time::now();
+    ros::Time waypoint_stable_since(0);
+    bool paused_for_altitude = false;
+
     while (ros::ok())
     {
+        // Estimate real horizontal velocity from local-position feedback.
+        // Low-pass filtering avoids declaring a drifting/noisy pose as high speed.
+        const ros::Time now = ros::Time::now();
+        const double velocity_dt = (now - last_velocity_time).toSec();
+        if (velocity_dt > 0.01)
+        {
+            const double measured_vx =
+                (current_pose_.pose.position.x - last_pose_x) / velocity_dt;
+            const double measured_vy =
+                (current_pose_.pose.position.y - last_pose_y) / velocity_dt;
+            const double alpha = 0.25;
+            filtered_vx += alpha * (measured_vx - filtered_vx);
+            filtered_vy += alpha * (measured_vy - filtered_vy);
+            last_pose_x = current_pose_.pose.position.x;
+            last_pose_y = current_pose_.pose.position.y;
+            last_velocity_time = now;
+        }
+
+        // Real altitude error: used both to hold height and to gate XY motion.
+        const double real_z = current_pose_.pose.position.z;
+        const double z_err = TARGET_ALTITUDE_ - real_z;
+        const bool altitude_ok = std::abs(z_err) <= ALT_PAUSE_XY;
+
         // ============================================================
         // Waypoint mission logic
         // ============================================================
@@ -287,22 +331,42 @@ void OffboardNode::hoverLoop()
             double dx = current_pose_.pose.position.x - target_wp_x_;
             double dy = current_pose_.pose.position.y - target_wp_y_;
             double dist = std::sqrt(dx*dx + dy*dy);
+            double horizontal_speed =
+                std::sqrt(filtered_vx*filtered_vx + filtered_vy*filtered_vy);
 
-            if (dist < WAYPOINT_RADIUS_)
+            // Merely passing through the radius is not enough: the aircraft
+            // must remain inside it at low speed, and altitude must be OK,
+            // before the hold begins.
+            if (altitude_ok &&
+                dist < WAYPOINT_RADIUS_ &&
+                horizontal_speed < WAYPOINT_STOP_SPEED)
+            {
+                if (waypoint_stable_since.isZero())
+                    waypoint_stable_since = now;
+            }
+            else
+            {
+                waypoint_stable_since = ros::Time(0);
+            }
+
+            if (!waypoint_stable_since.isZero() &&
+                (now - waypoint_stable_since).toSec() >= WAYPOINT_STABLE_TIME)
             {
                 // Reached current waypoint!
-                ROS_INFO("Reached waypoint %d/%zu, holding %.1f sec...",
+                ROS_INFO("Reached waypoint %d/%zu (speed %.2f m/s), holding %.1f sec...",
                          current_waypoint_index_ + 1,
                          waypoints_.size(),
+                         horizontal_speed,
                          WAYPOINT_HOLD_TIME_);
 
                 // Hold position for WAYPOINT_HOLD_TIME_ seconds
-                // (keep sending same setpoint during hold)
+                // (keep sending same setpoint during hold, Z pinned)
                 ros::Time hold_start = ros::Time::now();
                 while (ros::ok() && (ros::Time::now() - hold_start).toSec() < WAYPOINT_HOLD_TIME_)
                 {
-                    // Keep publishing same setpoint (mover_ already at target)
+                    current_setpoint_z_ = TARGET_ALTITUDE_;
                     mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
+                    current_setpoint_z_ = TARGET_ALTITUDE_;
                     setpoint_msg_.pose.position.x = current_setpoint_x_;
                     setpoint_msg_.pose.position.y = current_setpoint_y_;
                     setpoint_msg_.pose.position.z = current_setpoint_z_;
@@ -320,6 +384,7 @@ void OffboardNode::hoverLoop()
                     target_wp_x_ = waypoints_[current_waypoint_index_].x;
                     target_wp_y_ = waypoints_[current_waypoint_index_].y;
                     mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                    waypoint_stable_since = ros::Time(0);
                     ROS_INFO("-> Flying to waypoint %d/%zu: (%.2f, %.2f)",
                              current_waypoint_index_ + 1,
                              waypoints_.size(),
@@ -342,6 +407,7 @@ void OffboardNode::hoverLoop()
                 target_wp_x_ = waypoints_[0].x;
                 target_wp_y_ = waypoints_[0].y;
                 mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                waypoint_stable_since = ros::Time(0);
                 ROS_INFO("-> Starting waypoint mission, flying to waypoint 1/%zu: (%.2f, %.2f)",
                          waypoints_.size(), target_wp_x_, target_wp_y_);
             }
@@ -350,7 +416,68 @@ void OffboardNode::hoverLoop()
         // ============================================================
         // Smooth mover update + publish setpoint
         // ============================================================
-        mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
+        if (mission_active_ && !altitude_ok)
+        {
+            // Altitude dropped: freeze XY at current setpoint, only recover Z.
+            // This keeps height hold from fighting horizontal tracking.
+            ROS_WARN_THROTTLE(1.0,
+                "Altitude error %.2f m (real_z=%.2f), pausing XY until within %.2f m",
+                z_err, real_z, ALT_PAUSE_XY);
+            current_setpoint_z_ = TARGET_ALTITUDE_;
+            mover_.setTarget(current_setpoint_x_, current_setpoint_y_, TARGET_ALTITUDE_);
+            paused_for_altitude = true;
+        }
+        else
+        {
+            // After an altitude pause, re-arm the current waypoint target once.
+            if (mission_active_ && paused_for_altitude)
+            {
+                mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                paused_for_altitude = false;
+                ROS_INFO("Altitude recovered (real_z=%.2f), resuming XY toward waypoint",
+                         real_z);
+            }
+
+            const double previous_setpoint_x = current_setpoint_x_;
+            const double previous_setpoint_y = current_setpoint_y_;
+            mover_.update(current_setpoint_x_, current_setpoint_y_, current_setpoint_z_);
+
+            if (mission_active_)
+            {
+                const double real_dx =
+                    current_pose_.pose.position.x - target_wp_x_;
+                const double real_dy =
+                    current_pose_.pose.position.y - target_wp_y_;
+                const double real_dist = std::sqrt(real_dx*real_dx + real_dy*real_dy);
+
+                // Tighter approach: at 0.5 m -> 0.20 m/s; at 0.20 m -> 0.11 m/s.
+                const double speed_limit = std::max(
+                    WAYPOINT_MIN_SPEED,
+                    std::min(WAYPOINT_MAX_SPEED,
+                             WAYPOINT_SLOWDOWN_GAIN * real_dist));
+                const double max_xy_step = speed_limit / SETPOINT_RATE_;
+
+                const double step_x = current_setpoint_x_ - previous_setpoint_x;
+                const double step_y = current_setpoint_y_ - previous_setpoint_y;
+                const double xy_step = std::sqrt(step_x*step_x + step_y*step_y);
+                if (xy_step > max_xy_step && xy_step > 1e-6)
+                {
+                    const double scale = max_xy_step / xy_step;
+                    current_setpoint_x_ = previous_setpoint_x + step_x * scale;
+                    current_setpoint_y_ = previous_setpoint_y + step_y * scale;
+
+                    // SmoothMover may have marked the target as reached before
+                    // this slower step was applied. Re-arm it so the setpoint
+                    // continues all the way to the waypoint on later iterations.
+                    mover_.setTarget(target_wp_x_, target_wp_y_, TARGET_ALTITUDE_);
+                }
+            }
+        }
+
+        // Pin commanded altitude once we are in / past climb completion.
+        // Do not snap Z during the initial smooth climb.
+        if (mission_active_ || (mission_started_ && mover_.isTargetReached()))
+            current_setpoint_z_ = TARGET_ALTITUDE_;
 
         setpoint_msg_.pose.position.x = current_setpoint_x_;
         setpoint_msg_.pose.position.y = current_setpoint_y_;
@@ -358,6 +485,7 @@ void OffboardNode::hoverLoop()
         publishSetpoint();
 
         // Check if we lost OFFBOARD mode
+
         if (current_state_.mode != "OFFBOARD")
         {
             ROS_WARN_THROTTLE(5.0,
